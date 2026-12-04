@@ -46,7 +46,7 @@ class BinTaskModel:
                             pos=[0, sy * (iy + wall / 2), h], rgba=rgba)
         return bin_body
 
-    def build_model():
+    def build_model(random_rotation = True, extra_friction = False):
         """Build spec, compile and return model."""
         SCENE = Path(__file__).resolve().parents[2] / "assets/mujoco_menagerie/franka_emika_panda/scene.xml"
         spec = mujoco.MjSpec.from_file(str(SCENE))
@@ -56,8 +56,10 @@ class BinTaskModel:
         possible_spots = BinTaskModel.cube_spots()
         chosen_spots = np.random.permutation(possible_spots)[:CUBE_COUNT]
         for i, spot in enumerate(chosen_spots):
-            # TODO add random rotation
             cube = spec.worldbody.add_body(name=f"cube_{i}", pos=spot)
+            if random_rotation:
+                cube.alt.type = mujoco.mjtOrientation.mjORIENTATION_EULER
+                cube.alt.euler = [0, 0, np.random.uniform(0, 90)]
             cube.add_freejoint()
             cube.add_geom(
                 type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -84,9 +86,9 @@ class BinTaskModel:
         # Bin
         BinTaskModel.add_bin(spec, "bin", [0.4, 0.6, 0.0])
 
-        # Increase friction
-        spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
-        spec.option.impratio = 10
+        if extra_friction:
+            spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
+            spec.option.impratio = 2
 
         return spec.compile()
 
@@ -152,9 +154,12 @@ class BinTaskController:
             "gripper_cmd": gripper_cmd
             }
 
-    def compute_cube_movements(self, cube_pos):
+    def compute_cube_movements(self, cube_pos, cube_z_rot):
         """Compute all necessary movement task to pick up a cube and place it in the bin."""
         GRIPPER_DOWN = mink.SO3.from_rpy_radians(np.pi, 0.0, 0.0)
+        # Align for smaller rotation
+        grab_z_rot = (cube_z_rot + np.pi / 4) % (np.pi / 2) - np.pi / 4
+        GRIPPER_CUBE_ROT = mink.SO3.from_rpy_radians(np.pi, 0.0, grab_z_rot)
 
         hover_pos = np.array(cube_pos) + (0,0,0.2)
         grab_pos = np.array(cube_pos) + (0,0,0.1)
@@ -166,16 +171,21 @@ class BinTaskController:
                                         0.5])
 
         target_hover = mink.SE3.from_rotation_and_translation(GRIPPER_DOWN, hover_pos)
-        target_grab = mink.SE3.from_rotation_and_translation(GRIPPER_DOWN, grab_pos)
+        target_hover_rot = mink.SE3.from_rotation_and_translation(GRIPPER_CUBE_ROT, hover_pos)
+        target_grab = mink.SE3.from_rotation_and_translation(GRIPPER_CUBE_ROT, grab_pos)
         target_table_transport = mink.SE3.from_rotation_and_translation(GRIPPER_DOWN, table_transport_pos)
         target_bin_transport = mink.SE3.from_rotation_and_translation(GRIPPER_DOWN, bin_transport_pos)
 
         # over open
         self.q_goal_path.append({"q": self.solve_ik(target_hover), "gripper": 255})
-        # down open
+        # over open rot
+        self.q_goal_path.append({"q": self.solve_ik(target_hover_rot), "gripper": 255})
+        # down open rot
         self.q_goal_path.append({"q": self.solve_ik(target_grab), "gripper": 255})
-        # down closed
+        # down closed rot
         self.q_goal_path.append({"q": self.solve_ik(target_grab), "gripper": 0})
+        # over closed rot
+        self.q_goal_path.append({"q": self.solve_ik(target_hover_rot), "gripper": 0})
         # over closed
         self.q_goal_path.append({"q": self.solve_ik(target_hover), "gripper": 0})
         # table closed
@@ -196,8 +206,10 @@ class BinTaskController:
             cubes = [cube for cube in cubes if cube.startswith("cube_")]
 
             for cube in cubes:
-                cube_pos = self.data.body(cube).xpos
-                self.compute_cube_movements(cube_pos=cube_pos)
+                cube_obj = self.data.body(cube)
+                R = cube_obj.xmat.reshape(3, 3)
+                z_rot = np.arctan2(R[1, 0], R[0, 0])
+                self.compute_cube_movements(cube_pos=cube_obj.xpos, cube_z_rot=z_rot)
 
             self.state = "grasping"
         elif len(self.q_goal_path) > 0 and self.movement_segment is None:
@@ -241,6 +253,8 @@ def main():
     CONTROLLER_FPS = 120
     next_controller_wall = 0.0
 
+    RENDER_CAMERA = True
+
     start_wall = time.time()
     start_sim = data.time
 
@@ -268,8 +282,9 @@ def main():
                 next_camera_wall = wall + 1.0 / CAMERA_FPS
                 renderer.update_scene(data, camera="camera_front")
                 rgb = renderer.render()
-                cv2.imshow("camera_front", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-                cv2.waitKey(1)          
+                if RENDER_CAMERA:
+                    cv2.imshow("camera_front", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+                    cv2.waitKey(1)          
 
     cv2.destroyAllWindows()
 
